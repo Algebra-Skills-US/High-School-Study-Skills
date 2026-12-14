@@ -1,0 +1,1292 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>EmulatorJS Handheld Launcher</title>
+    <script>
+        // Polyfill storage and Screen Wake Lock if running inside a sandboxed/restricted preview iframe
+        (function () {
+            function createMemoryStorage() {
+                var store = Object.create(null);
+                return {
+                    getItem: function (k) { return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null; },
+                    setItem: function (k, v) { store[k] = String(v); },
+                    removeItem: function (k) { delete store[k]; },
+                    clear: function () { store = Object.create(null); },
+                    key: function (i) { return Object.keys(store)[i] || null; },
+                    get length() { return Object.keys(store).length; }
+                };
+            }
+            ['localStorage', 'sessionStorage'].forEach(function (name) {
+                try {
+                    var k = '__ejs_test__';
+                    window[name].setItem(k, '1');
+                    window[name].removeItem(k);
+                } catch (e) {
+                    try {
+                        Object.defineProperty(window, name, { value: createMemoryStorage(), configurable: true });
+                    } catch (_) {}
+                }
+            });
+
+            // Catch Permissions-Policy NotAllowedError when RetroArch/Emscripten requests Screen Wake Lock inside an iframe
+            if (typeof navigator !== 'undefined' && navigator.wakeLock && typeof navigator.wakeLock.request === 'function') {
+                var origWakeLockRequest = navigator.wakeLock.request.bind(navigator.wakeLock);
+                var safeWakeLockRequest = function (type) {
+                    return origWakeLockRequest(type).catch(function () {
+                        return {
+                            released: false,
+                            type: type || 'screen',
+                            onrelease: null,
+                            release: function () {
+                                this.released = true;
+                                return Promise.resolve();
+                            },
+                            addEventListener: function () {},
+                            removeEventListener: function () {},
+                            dispatchEvent: function () { return true; }
+                        };
+                    });
+                };
+                try {
+                    navigator.wakeLock.request = safeWakeLockRequest;
+                } catch (_) {
+                    try {
+                        Object.defineProperty(navigator.wakeLock, 'request', {
+                            value: safeWakeLockRequest,
+                            configurable: true
+                        });
+                    } catch (__) {}
+                }
+            }
+        })();
+    </script>
+    <!-- Tailwind CSS for responsive styling -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- JSZip for inspecting .zip ROMs and pre-packaged HTML web bundles -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+    <script>
+        // Fallback if cloudflare CDN is blocked by a network filter
+        if (typeof JSZip === 'undefined') {
+            document.write('<script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"><\/script>');
+        }
+    </script>
+    <!-- Inter Font -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    fontFamily: {
+                        sans: ['Inter', 'sans-serif']
+                    }
+                }
+            }
+        };
+    </script>
+    <style>
+        /* Ensure full-bleed viewport support for the emulator container */
+        html, body {
+            margin: 0;
+            padding: 0;
+            height: 100%;
+            font-family: 'Inter', sans-serif;
+        }
+        /* Custom scrollbar for code preview */
+        pre::-webkit-scrollbar {
+            height: 8px;
+        }
+        pre::-webkit-scrollbar-track {
+            background: rgba(15, 23, 42, 0.5);
+            border-radius: 8px;
+        }
+        pre::-webkit-scrollbar-thumb {
+            background: rgba(100, 116, 139, 0.5);
+            border-radius: 8px;
+        }
+    </style>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen flex flex-col selection:bg-rose-500 selection:text-white">
+
+    <!-- Custom Toast Notification (replaces alert/confirm) -->
+    <div id="toast" class="fixed bottom-5 right-5 z-50 transform translate-y-20 opacity-0 transition-all duration-300 pointer-events-none">
+        <div id="toast-content" class="bg-slate-800 border border-slate-700 text-slate-100 px-4 py-3 rounded-xl shadow-2xl flex items-center gap-3 text-sm font-medium max-w-md">
+            <span id="toast-icon" class="text-rose-400 shrink-0">●</span>
+            <span id="toast-message">Notification message</span>
+        </div>
+    </div>
+
+    <!-- Setup View (Hidden once the emulator starts) -->
+    <main id="setup-view" class="flex-1 flex flex-col items-center justify-center p-4 sm:p-6 md:p-8">
+        <div class="w-full max-w-3xl bg-slate-900/90 border border-slate-800 rounded-2xl shadow-2xl overflow-hidden backdrop-blur-sm">
+            
+            <!-- Header Banner -->
+            <div class="bg-gradient-to-r from-rose-600 via-red-600 to-rose-700 p-6 sm:p-8 relative overflow-hidden">
+                <div class="relative z-10 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+                    <div>
+                        <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-black/25 text-white/95 text-xs font-semibold tracking-wide uppercase mb-2">
+                            <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+                            EmulatorJS Ready
+                        </div>
+                        <h1 class="text-2xl sm:text-3xl font-bold text-white tracking-tight">Handheld ROM Launcher</h1>
+                        <p class="text-rose-100 text-sm sm:text-base mt-1">
+                            Load your personal game backups directly in your browser or generate configured HTML code.
+                        </p>
+                    </div>
+                    <!-- Minimalist SVG Poké-inspired Emblem -->
+                    <div class="hidden sm:flex items-center justify-center w-16 h-16 rounded-2xl bg-white/15 border border-white/20 backdrop-blur-md shrink-0">
+                        <svg class="w-9 h-9 text-white" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                            <circle cx="12" cy="12" r="9" />
+                            <path d="M3 12h6m6 0h6" />
+                            <circle cx="12" cy="12" r="3" />
+                        </svg>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Configuration Body -->
+            <div class="p-6 sm:p-8 space-y-6">
+
+                <!-- Step 1: Select System / Core -->
+                <div>
+                    <div class="flex items-center justify-between mb-3">
+                        <label class="text-sm font-semibold text-slate-200 uppercase tracking-wider">
+                            1. Select Console Core (<code class="text-rose-400 font-mono lowercase">EJS_core</code>)
+                        </label>
+                        <span id="auto-detect-badge" class="hidden text-xs font-medium px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                            Auto-detected from file
+                        </span>
+                    </div>
+
+                    <div id="core-grid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                        <!-- Game Boy -->
+                        <button type="button" data-core="gb" class="core-btn text-left p-3.5 rounded-xl border border-slate-700/80 bg-slate-800/50 hover:bg-slate-800 transition-all focus:outline-none">
+                            <div class="flex items-center justify-between">
+                                <span class="font-semibold text-slate-100 text-sm">Game Boy</span>
+                                <span class="text-xs font-mono px-2 py-0.5 rounded bg-slate-950 text-rose-400 border border-slate-800">gb</span>
+                            </div>
+                            <p class="text-xs text-slate-400 mt-1">Red, Blue, Yellow (.gb)</p>
+                        </button>
+
+                        <!-- Game Boy Color -->
+                        <button type="button" data-core="gbc" class="core-btn text-left p-3.5 rounded-xl border border-slate-700/80 bg-slate-800/50 hover:bg-slate-800 transition-all focus:outline-none">
+                            <div class="flex items-center justify-between">
+                                <span class="font-semibold text-slate-100 text-sm">Game Boy Color</span>
+                                <span class="text-xs font-mono px-2 py-0.5 rounded bg-slate-950 text-rose-400 border border-slate-800">gbc</span>
+                            </div>
+                            <p class="text-xs text-slate-400 mt-1">Gold, Silver, Crystal (.gbc)</p>
+                        </button>
+
+                        <!-- Game Boy Advance (Default Selected) -->
+                        <button type="button" data-core="gba" class="core-btn active text-left p-3.5 rounded-xl border-2 border-rose-500 bg-rose-500/10 transition-all focus:outline-none">
+                            <div class="flex items-center justify-between">
+                                <span class="font-semibold text-white text-sm">Game Boy Advance</span>
+                                <span class="text-xs font-mono px-2 py-0.5 rounded bg-slate-950 text-rose-400 border border-rose-500/40">gba</span>
+                            </div>
+                            <p class="text-xs text-slate-300 mt-1">Ruby, Sapphire, Emerald, FR/LG (.gba)</p>
+                        </button>
+
+                        <!-- Nintendo DS -->
+                        <button type="button" data-core="nds" class="core-btn text-left p-3.5 rounded-xl border border-slate-700/80 bg-slate-800/50 hover:bg-slate-800 transition-all focus:outline-none">
+                            <div class="flex items-center justify-between">
+                                <span class="font-semibold text-slate-100 text-sm">Nintendo DS</span>
+                                <span class="text-xs font-mono px-2 py-0.5 rounded bg-slate-950 text-rose-400 border border-slate-800">nds</span>
+                            </div>
+                            <p class="text-xs text-slate-400 mt-1">Diamond, Pearl, Platinum, HG/SS, B/W (.nds)</p>
+                        </button>
+
+                        <!-- Nintendo 64 -->
+                        <button type="button" data-core="n64" class="core-btn text-left p-3.5 rounded-xl border border-slate-700/80 bg-slate-800/50 hover:bg-slate-800 transition-all focus:outline-none">
+                            <div class="flex items-center justify-between">
+                                <span class="font-semibold text-slate-100 text-sm">Nintendo 64</span>
+                                <span class="text-xs font-mono px-2 py-0.5 rounded bg-slate-950 text-rose-400 border border-slate-800">n64</span>
+                            </div>
+                            <p class="text-xs text-slate-400 mt-1">Stadium 1 &amp; 2, Snap (.z64, .n64)</p>
+                        </button>
+
+                        <!-- SNES -->
+                        <button type="button" data-core="snes" class="core-btn text-left p-3.5 rounded-xl border border-slate-700/80 bg-slate-800/50 hover:bg-slate-800 transition-all focus:outline-none">
+                            <div class="flex items-center justify-between">
+                                <span class="font-semibold text-slate-100 text-sm">Super NES</span>
+                                <span class="text-xs font-mono px-2 py-0.5 rounded bg-slate-950 text-rose-400 border border-slate-800">snes</span>
+                            </div>
+                            <p class="text-xs text-slate-400 mt-1">Classic 16-bit titles (.sfc, .smc)</p>
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Step 2: Mode Switcher (Local File vs Hosted URL) -->
+                <div>
+                    <div class="flex border-b border-slate-800 mb-4">
+                        <button type="button" id="tab-local" class="px-4 py-2.5 text-sm font-semibold border-b-2 border-rose-500 text-rose-400 transition-colors">
+                            Load Local ROM File
+                        </button>
+                        <button type="button" id="tab-url" class="px-4 py-2.5 text-sm font-semibold border-b-2 border-transparent text-slate-400 hover:text-slate-200 transition-colors">
+                            Hosted URL &amp; HTML Generator
+                        </button>
+                    </div>
+
+                    <!-- Panel A: Local File Picker -->
+                    <div id="panel-local" class="space-y-4">
+                        <div id="drop-zone" class="border-2 border-dashed border-slate-700 hover:border-rose-500/70 rounded-2xl p-6 sm:p-8 text-center transition-colors cursor-pointer bg-slate-950/50">
+                            <input type="file" id="rom-file-input" class="hidden" accept=".gb,.gbc,.gba,.nds,.z64,.n64,.v64,.sfc,.smc,.zip,.7z,.html,.htm">
+                            <div class="w-12 h-12 rounded-xl bg-slate-800 text-rose-400 flex items-center justify-center mx-auto mb-3">
+                                <svg class="w-6 h-6" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" />
+                                </svg>
+                            </div>
+                            <p id="file-label-primary" class="text-sm sm:text-base font-medium text-slate-200">
+                                Tap to choose your ROM or .zip file, or drag and drop it here
+                            </p>
+                            <p id="file-label-secondary" class="text-xs text-slate-400 mt-1">
+                                Supports .gb, .gbc, .gba, .nds, .z64, .zip archives, and standalone .html web bundles
+                            </p>
+                        </div>
+
+                        <div class="flex flex-col sm:flex-row gap-3">
+                            <button type="button" id="launch-local-btn" disabled class="flex-1 py-3.5 px-6 rounded-xl font-semibold text-white bg-rose-600 hover:bg-rose-500 disabled:bg-slate-800 disabled:text-slate-500 disabled:cursor-not-allowed shadow-lg shadow-rose-600/20 disabled:shadow-none transition-all flex items-center justify-center gap-2">
+                                <svg class="w-5 h-5" fill="currentColor" viewBox="0 0 20 20">
+                                    <path d="M6.3 2.841A1.5 1.5 0 004 4.11V15.89a1.5 1.5 0 002.3 1.269l9.344-5.89a1.5 1.5 0 000-2.538L6.3 2.84z" />
+                                </svg>
+                                <span id="launch-local-btn-text">Start Emulation</span>
+                            </button>
+                            <button type="button" id="download-extracted-btn" class="hidden py-3.5 px-5 rounded-xl font-semibold text-slate-200 bg-slate-800 hover:bg-slate-700 border border-slate-700 transition-all text-sm">
+                                Save Extracted ROM
+                            </button>
+                        </div>
+                    </div>
+
+                    <!-- Panel B: Direct URL & HTML Snippet Generator -->
+                    <div id="panel-url" class="hidden space-y-4">
+                        <div>
+                            <label for="rom-url-input" class="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-1.5">
+                                ROM File URL or Relative GitHub Pages Path (<code class="text-rose-400 font-mono lowercase">EJS_gameUrl</code>)
+                            </label>
+                            <input type="text" id="rom-url-input" placeholder="roms/pokemon_emerald.gba or https://raw.githubusercontent.com/user/repo/main/game.gba" class="w-full px-4 py-3 rounded-xl bg-slate-950 border border-slate-700 text-slate-100 placeholder-slate-500 text-sm focus:outline-none focus:border-rose-500">
+                            <p class="text-xs text-slate-400 mt-1.5">
+                                Tip: On GitHub Pages, use a relative path (e.g. <code class="text-slate-300">roms/game.gba</code>) or paste a GitHub file URL—<code class="text-slate-300">/blob/</code> links convert to CORS-enabled <code class="text-slate-300">raw.githubusercontent.com</code> automatically.
+                            </p>
+                        </div>
+
+                        <div>
+                            <label for="cdn-select" class="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-1.5">
+                                EmulatorJS Engine Server (<code class="text-rose-400 font-mono lowercase">EJS_pathtodata</code>)
+                            </label>
+                            <select id="cdn-select" class="w-full px-4 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-slate-100 text-sm focus:outline-none focus:border-rose-500">
+                                <option value="auto">Auto-Fallback (Official CDN → unpkg / jsDelivr Core Mirrors)</option>
+                                <option value="jsdelivr">unpkg / jsDelivr Core Mirrors First (Best for GitHub Pages)</option>
+                                <option value="official">Official CDN First (cdn.emulatorjs.org)</option>
+                            </select>
+                        </div>
+
+                        <div class="flex flex-col sm:flex-row gap-3">
+                            <button type="button" id="launch-url-btn" class="flex-1 py-3 px-5 rounded-xl font-semibold text-white bg-rose-600 hover:bg-rose-500 transition-all text-sm">
+                                Launch from URL
+                            </button>
+                            <button type="button" id="copy-code-btn" class="py-3 px-5 rounded-xl font-semibold text-slate-200 bg-slate-800 hover:bg-slate-700 border border-slate-700 transition-all text-sm">
+                                Copy Configured HTML
+                            </button>
+                        </div>
+
+                        <!-- Live Code Preview -->
+                        <div class="mt-4">
+                            <div class="flex items-center justify-between mb-1.5">
+                                <span class="text-xs font-semibold text-slate-400 uppercase tracking-wider">Generated HTML Snippet</span>
+                            </div>
+                            <pre id="code-preview" class="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-emerald-400 overflow-x-auto leading-relaxed"></pre>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Helpful Tips Footer -->
+                <div class="pt-4 border-t border-slate-800/80 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 text-xs text-slate-400">
+                    <span>Controls: Arrow Keys / WASD, Z (A), X (B), Enter (Start), Shift (Select)</span>
+                    <span>Use only legally obtained personal backups.</span>
+                </div>
+            </div>
+        </div>
+    </main>
+
+    <!-- Emulator Active View (Hidden until launched) -->
+    <div id="emulator-view" class="hidden flex-col w-full h-screen bg-black">
+        <!-- Minimalist Top Control Bar -->
+        <header class="h-12 bg-slate-900 border-b border-slate-800 px-4 flex items-center justify-between shrink-0">
+            <div class="flex items-center gap-3 truncate">
+                <span id="active-core-badge" class="text-xs font-mono uppercase px-2 py-0.5 rounded bg-rose-600 text-white font-semibold">GBA</span>
+                <span id="active-game-title" class="text-sm font-medium text-slate-200 truncate">Loading ROM...</span>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+                <button type="button" id="fullscreen-btn" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold transition-colors flex items-center gap-1.5">
+                    <svg id="fullscreen-icon-enter" class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M4 8V4h4M20 8V4h-4M4 16v4h4m12-4v4h-4" />
+                    </svg>
+                    <svg id="fullscreen-icon-exit" class="w-3.5 h-3.5 hidden" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M9 4v5H4m11-5v5h5M9 20v-5H4m11 5v-5h5" />
+                    </svg>
+                    <span id="fullscreen-btn-text">Fullscreen</span>
+                </button>
+                <button type="button" id="reset-launcher-btn" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold transition-colors">
+                    Switch ROM
+                </button>
+            </div>
+        </header>
+
+        <!-- Dismissible Fullscreen Error Banner -->
+        <div id="fullscreen-error-banner" role="alert" class="hidden bg-rose-950/95 border-b border-rose-500/40 px-4 py-2.5 flex items-center justify-between gap-3 text-xs sm:text-sm text-rose-200 shrink-0">
+            <div class="flex items-center gap-2">
+                <svg class="w-4 h-4 text-rose-400 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v2m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z" />
+                </svg>
+                <span id="fullscreen-error-text">Unable to enter fullscreen mode.</span>
+            </div>
+            <button type="button" id="dismiss-fullscreen-error-btn" class="px-2 py-0.5 rounded bg-rose-900/80 hover:bg-rose-800 text-rose-100 text-xs font-semibold shrink-0">
+                Dismiss
+            </button>
+        </div>
+
+        <!-- EmulatorJS & HTML Bundle Mount Container -->
+        <div class="flex-1 w-full h-full relative overflow-hidden">
+            <div id="game" class="w-full h-full"></div>
+            <iframe id="html-bundle-frame" class="hidden w-full h-full border-0 bg-black" allow="autoplay; fullscreen; gamepad; screen-wake-lock" allowfullscreen></iframe>
+        </div>
+    </div>
+
+    <script>
+        /**
+         * EmulatorJS Pokémon Launcher Logic
+         * Manages console core selection, ZIP archive inspection, HTML web-bundle playback,
+         * local Blob URL creation, multi-CDN failover, fullscreen mode, and dynamic EmulatorJS loading.
+         */
+        (function () {
+            // Application State
+            let selectedCore = 'gba';
+            let selectedFile = null;
+            let activeBlobUrl = null;
+            let launchMode = 'rom'; // 'rom' | 'html-bundle'
+            let extractedRomBlob = null;
+            let extractedRomFilename = '';
+            let extractedHtmlContent = '';
+            let extractedHtmlName = '';
+            let toastTimeout = null;
+            let activeConsoleErrorRestore = null;
+
+            // Ordered Core-Complete CDN Mirrors (Verified to serve both loader/runtime AND cores/*.data via CORS)
+            const CDN_MIRRORS = [
+                {
+                    id: 'official',
+                    name: 'Official EmulatorJS CDN',
+                    path: 'https://cdn.emulatorjs.org/stable/data/'
+                },
+                {
+                    id: 'unpkg-full',
+                    name: 'unpkg Core-Complete Mirror',
+                    path: 'https://unpkg.com/@kreijstal/emulatorjs@4.2.3-build.1/'
+                },
+                {
+                    id: 'jsdelivr-seraph',
+                    name: 'jsDelivr EmulatorJS Mirror',
+                    path: 'https://cdn.jsdelivr.net/gh/a456pur/seraph@81f551ca0aa8e3d6018d32d8ac5904ac9bc78f76/storage/emulatorjs/data/'
+                }
+            ];
+
+            // Maps EJS_core IDs to their compiled RetroArch WASM archive prefix in cores/
+            const CORE_ARCHIVE_MAP = {
+                gb: 'gambatte',
+                gbc: 'gambatte',
+                gba: 'mgba',
+                nds: 'melonds',
+                n64: 'mupen64plus_next',
+                snes: 'snes9x'
+            };
+
+            // Extension-to-Core Mapping for Automatic Detection
+            const EXT_TO_CORE = {
+                gb: 'gb',
+                gbc: 'gbc',
+                gba: 'gba',
+                nds: 'nds',
+                z64: 'n64',
+                n64: 'n64',
+                v64: 'n64',
+                sfc: 'snes',
+                smc: 'snes'
+            };
+
+            // DOM Element References
+            const setupView = document.getElementById('setup-view');
+            const emulatorView = document.getElementById('emulator-view');
+            const gameContainer = document.getElementById('game');
+            const htmlBundleFrame = document.getElementById('html-bundle-frame');
+            const activeCoreBadge = document.getElementById('active-core-badge');
+            const activeGameTitle = document.getElementById('active-game-title');
+            const resetLauncherBtn = document.getElementById('reset-launcher-btn');
+            const fullscreenBtn = document.getElementById('fullscreen-btn');
+            const fullscreenBtnText = document.getElementById('fullscreen-btn-text');
+            const fullscreenIconEnter = document.getElementById('fullscreen-icon-enter');
+            const fullscreenIconExit = document.getElementById('fullscreen-icon-exit');
+            const fullscreenErrorBanner = document.getElementById('fullscreen-error-banner');
+            const fullscreenErrorText = document.getElementById('fullscreen-error-text');
+            const dismissFullscreenErrorBtn = document.getElementById('dismiss-fullscreen-error-btn');
+
+            const coreBtns = document.querySelectorAll('.core-btn');
+            const autoDetectBadge = document.getElementById('auto-detect-badge');
+
+            const tabLocal = document.getElementById('tab-local');
+            const tabUrl = document.getElementById('tab-url');
+            const panelLocal = document.getElementById('panel-local');
+            const panelUrl = document.getElementById('panel-url');
+
+            const dropZone = document.getElementById('drop-zone');
+            const romFileInput = document.getElementById('rom-file-input');
+            const fileLabelPrimary = document.getElementById('file-label-primary');
+            const fileLabelSecondary = document.getElementById('file-label-secondary');
+            const launchLocalBtn = document.getElementById('launch-local-btn');
+            const launchLocalBtnText = document.getElementById('launch-local-btn-text');
+            const downloadExtractedBtn = document.getElementById('download-extracted-btn');
+
+            const romUrlInput = document.getElementById('rom-url-input');
+            const cdnSelect = document.getElementById('cdn-select');
+            const launchUrlBtn = document.getElementById('launch-url-btn');
+            const copyCodeBtn = document.getElementById('copy-code-btn');
+            const codePreview = document.getElementById('code-preview');
+
+            const toast = document.getElementById('toast');
+            const toastIcon = document.getElementById('toast-icon');
+            const toastMessage = document.getElementById('toast-message');
+
+            // Custom Toast Notification Helper
+            function showToast(message, isError) {
+                if (toastTimeout) {
+                    clearTimeout(toastTimeout);
+                }
+                toastMessage.textContent = message;
+                toastIcon.className = isError ? 'text-rose-400 shrink-0' : 'text-emerald-400 shrink-0';
+                toast.classList.remove('translate-y-20', 'opacity-0');
+                toastTimeout = setTimeout(function () {
+                    toast.classList.add('translate-y-20', 'opacity-0');
+                }, 4200);
+            }
+
+            // Update Selected Console Core UI
+            function selectCore(coreId, isAutoDetected) {
+                selectedCore = coreId;
+                coreBtns.forEach(function (btn) {
+                    const isMatch = btn.dataset.core === coreId;
+                    const badge = btn.querySelector('span.font-mono');
+                    if (isMatch) {
+                        btn.classList.remove('border', 'border-slate-700/80', 'bg-slate-800/50');
+                        btn.classList.add('active', 'border-2', 'border-rose-500', 'bg-rose-500/10');
+                        if (badge) {
+                            badge.classList.remove('border-slate-800');
+                            badge.classList.add('border-rose-500/40');
+                        }
+                    } else {
+                        btn.classList.remove('active', 'border-2', 'border-rose-500', 'bg-rose-500/10');
+                        btn.classList.add('border', 'border-slate-700/80', 'bg-slate-800/50');
+                        if (badge) {
+                            badge.classList.remove('border-rose-500/40');
+                            badge.classList.add('border-slate-800');
+                        }
+                    }
+                });
+
+                if (isAutoDetected) {
+                    autoDetectBadge.classList.remove('hidden');
+                } else {
+                    autoDetectBadge.classList.add('hidden');
+                }
+
+                updateCodePreview();
+            }
+
+            // Infer Core from ROM Extension
+            function detectCoreFromFilename(filename) {
+                if (!filename) return null;
+                const lower = filename.toLowerCase();
+                const dotIdx = lower.lastIndexOf('.');
+                if (dotIdx === -1) return null;
+                const ext = lower.slice(dotIdx + 1);
+                return EXT_TO_CORE[ext] || null;
+            }
+
+            // Convert GitHub /blob/ links to CORS-enabled raw.githubusercontent.com links
+            function normalizeRemoteRomUrl(rawUrl) {
+                const trimmed = (rawUrl || '').trim();
+                if (!trimmed) return '';
+                const ghBlobMatch = trimmed.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/([^/]+)\/(.+)$/i);
+                if (ghBlobMatch) {
+                    return (
+                        'https://raw.githubusercontent.com/' +
+                        ghBlobMatch[1] + '/' +
+                        ghBlobMatch[2] + '/' +
+                        ghBlobMatch[3] + '/' +
+                        ghBlobMatch[4]
+                    );
+                }
+                return trimmed;
+            }
+
+            // Generate Standalone HTML Snippet for GitHub Pages / Websites
+            function generateHtmlSnippet() {
+                const rawInput = romUrlInput.value.trim();
+                const normalizedUrl = normalizeRemoteRomUrl(rawInput) || 'roms/pokemon_game.gba';
+                const mirrors = getOrderedCdnMirrors().map(function (m) { return m.path; });
+
+                return [
+                    '<!DOCTYPE html>',
+                    '<html lang="en">',
+                    '<head>',
+                    '    <meta charset="UTF-8">',
+                    '    <meta name="viewport" content="width=device-width, initial-scale=1.0">',
+                    '    <title>EmulatorJS Player</title>',
+                    '    <style>',
+                    '        html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }',
+                    '        #game { width: 100%; height: 100%; }',
+                    '    </style>',
+                    '</head>',
+                    '<body>',
+                    '    <div id="game"></div>',
+                    '    <script>',
+                    '        // Safe Screen Wake Lock shim for embedded iframes',
+                    '        if (navigator.wakeLock && navigator.wakeLock.request) {',
+                    '            var _req = navigator.wakeLock.request.bind(navigator.wakeLock);',
+                    '            navigator.wakeLock.request = function (t) {',
+                    '                return _req(t).catch(function () {',
+                    '                    return { released: false, type: t || "screen", release: function () { return Promise.resolve(); } };',
+                    '                });',
+                    '            };',
+                    '        }',
+                    '        var EJS_MIRRORS = ' + JSON.stringify(mirrors) + ';',
+                    '        var mirrorIndex = 0;',
+                    '        function loadEmulatorMirror() {',
+                    '            if (mirrorIndex >= EJS_MIRRORS.length) return;',
+                    '            window.EJS_player = "#game";',
+                    '            window.EJS_core = ' + JSON.stringify(selectedCore) + ';',
+                    '            window.EJS_gameUrl = ' + JSON.stringify(normalizedUrl) + ';',
+                    '            window.EJS_pathtodata = EJS_MIRRORS[mirrorIndex++];',
+                    '            window.EJS_threads = false;',
+                    '            window.EJS_startOnLoaded = true;',
+                    '            var s = document.createElement("script");',
+                    '            s.src = window.EJS_pathtodata + "loader.js";',
+                    '            s.onerror = loadEmulatorMirror;',
+                    '            document.body.appendChild(s);',
+                    '        }',
+                    '        loadEmulatorMirror();',
+                    '    <\/script>',
+                    '</body>',
+                    '</html>'
+                ].join('\n');
+            }
+
+            // Refresh Live Code Preview
+            function updateCodePreview() {
+                if (codePreview) {
+                    codePreview.textContent = generateHtmlSnippet();
+                }
+            }
+
+            // Extract Base64 ROM Payload from Bundled HTML Web Exports (e.g., EmulatorJS / Bin2HTML exports)
+            function extractEmbeddedRomFromHtml(htmlText, fallbackBaseName) {
+                // Look for data:application/octet-stream;base64,... or large continuous base64 ROM strings (> 128 KB)
+                const dataUriMatch = htmlText.match(/data:[^;]+;base64,([A-Za-z0-9+/=\s]{131072,})/);
+                const rawB64Match = dataUriMatch || htmlText.match(/["']([A-Za-z0-9+/]{131072,}={0,2})["']/);
+                if (!rawB64Match) {
+                    return null;
+                }
+
+                try {
+                    const cleanB64 = rawB64Match[1].replace(/\s+/g, '');
+                    const binaryStr = atob(cleanB64);
+                    const len = binaryStr.length;
+                    const bytes = new Uint8Array(len);
+                    for (let i = 0; i < len; i++) {
+                        bytes[i] = binaryStr.charCodeAt(i);
+                    }
+
+                    // Detect core from EJS_core declaration inside HTML if present
+                    let core = selectedCore;
+                    const coreMatch = htmlText.match(/EJS_core\s*=\s*["']([a-z0-9_]+)["']/i);
+                    if (coreMatch && CORE_ARCHIVE_MAP[coreMatch[1].toLowerCase()]) {
+                        core = coreMatch[1].toLowerCase();
+                    } else if (len >= 0xC0 && bytes[0xB2] === 0x96) {
+                        // GBA cartridge header fixed byte 0x96 at offset 0xB2
+                        core = 'gba';
+                    }
+
+                    const ext = core === 'n64' ? 'z64' : core === 'snes' ? 'sfc' : core;
+                    const safeBase = (fallbackBaseName || 'pokemon_rom')
+                        .replace(/\.[^.]+$/, '')
+                        .replace(/[^a-zA-Z0-9_-]+/g, '_')
+                        .replace(/^_+|_+$/g, '') || 'pokemon_rom';
+
+                    // Check if the HTML already embeds a complete offline runtime (large inline script > 350 KB)
+                    const scriptMatches = htmlText.match(/<script\b[^>]*>([\s\S]*?)<\/script>/gi) || [];
+                    let totalScriptChars = 0;
+                    scriptMatches.forEach(function (tag) {
+                        totalScriptChars += tag.length;
+                    });
+                    const hasOfflineRuntime = totalScriptChars - cleanB64.length > 350000;
+
+                    return {
+                        blob: new Blob([bytes], { type: 'application/octet-stream' }),
+                        filename: safeBase + '.' + ext,
+                        core: core,
+                        hasOfflineRuntime: hasOfflineRuntime
+                    };
+                } catch (err) {
+                    console.warn('Could not decode embedded Base64 ROM:', err);
+                    return null;
+                }
+            }
+
+            // Inspect ZIP Archives for Raw ROMs or Standalone HTML Game Bundles
+            async function inspectZipArchive(file) {
+                if (typeof JSZip === 'undefined') {
+                    throw new Error('ZIP library failed to load. Please extract the .zip file on your device first.');
+                }
+
+                const zip = await JSZip.loadAsync(file);
+                const entries = Object.values(zip.files).filter(function (entry) {
+                    return !entry.dir && !entry.name.startsWith('__MACOSX/');
+                });
+
+                // 1. Prefer raw ROM files inside the ZIP
+                const romEntries = entries
+                    .filter(function (entry) {
+                        return detectCoreFromFilename(entry.name) !== null;
+                    })
+                    .sort(function (a, b) {
+                        const sizeA = (a._data && a._data.uncompressedSize) || 0;
+                        const sizeB = (b._data && b._data.uncompressedSize) || 0;
+                        return sizeB - sizeA;
+                    });
+
+                if (romEntries.length > 0) {
+                    const topRom = romEntries[0];
+                    const arrayBuf = await topRom.async('arraybuffer');
+                    const cleanName = topRom.name.split('/').pop();
+                    return {
+                        type: 'rom',
+                        blob: new Blob([arrayBuf], { type: 'application/octet-stream' }),
+                        filename: cleanName,
+                        core: detectCoreFromFilename(cleanName)
+                    };
+                }
+
+                // 2. Otherwise check for standalone HTML exports inside the ZIP (e.g., Pokémon_ Ghost Grey Version (1.html)
+                const htmlEntries = entries
+                    .filter(function (entry) {
+                        const lower = entry.name.toLowerCase();
+                        return lower.endsWith('.html') || lower.endsWith('.htm');
+                    })
+                    .sort(function (a, b) {
+                        const sizeA = (a._data && a._data.uncompressedSize) || 0;
+                        const sizeB = (b._data && b._data.uncompressedSize) || 0;
+                        return sizeB - sizeA;
+                    });
+
+                if (htmlEntries.length > 0) {
+                    const topHtml = htmlEntries[0];
+                    const htmlText = await topHtml.async('string');
+                    const cleanHtmlName = topHtml.name.split('/').pop();
+                    const embedded = extractEmbeddedRomFromHtml(htmlText, cleanHtmlName);
+
+                    return {
+                        type: 'html-bundle',
+                        htmlText: htmlText,
+                        htmlName: cleanHtmlName,
+                        embeddedRom: embedded
+                    };
+                }
+
+                throw new Error('No supported ROM (.gba, .gbc, .gb, .nds) or HTML game bundle was found inside this ZIP.');
+            }
+
+            // Handle Selected or Dropped Local File
+            async function handleFileSelection(file) {
+                if (!file) return;
+
+                selectedFile = file;
+                extractedRomBlob = null;
+                extractedRomFilename = '';
+                extractedHtmlContent = '';
+                extractedHtmlName = '';
+                downloadExtractedBtn.classList.add('hidden');
+
+                const lowerName = file.name.toLowerCase();
+                const sizeMb = (file.size / (1024 * 1024)).toFixed(2);
+
+                fileLabelPrimary.textContent = file.name;
+                fileLabelSecondary.textContent = 'Inspecting file (' + sizeMb + ' MB)...';
+                launchLocalBtn.disabled = true;
+                launchLocalBtnText.textContent = 'Preparing File...';
+
+                try {
+                    if (lowerName.endsWith('.zip')) {
+                        const result = await inspectZipArchive(file);
+                        if (result.type === 'rom') {
+                            launchMode = 'rom';
+                            extractedRomBlob = result.blob;
+                            extractedRomFilename = result.filename;
+                            if (result.core) {
+                                selectCore(result.core, true);
+                            }
+                            fileLabelSecondary.textContent = 'Extracted ROM: ' + result.filename + ' (' + sizeMb + ' MB ZIP)';
+                            downloadExtractedBtn.classList.remove('hidden');
+                            showToast('Extracted ' + result.filename + ' from archive.');
+                        } else {
+                            // HTML bundle inside ZIP
+                            extractedHtmlContent = result.htmlText;
+                            extractedHtmlName = result.htmlName;
+                            if (result.embeddedRom) {
+                                extractedRomBlob = result.embeddedRom.blob;
+                                extractedRomFilename = result.embeddedRom.filename;
+                                selectCore(result.embeddedRom.core, true);
+                                downloadExtractedBtn.classList.remove('hidden');
+
+                                // If the HTML bundle has no offline runtime, boot the extracted ROM directly in our multi-CDN EmulatorJS player
+                                if (!result.embeddedRom.hasOfflineRuntime) {
+                                    launchMode = 'rom';
+                                    fileLabelSecondary.textContent = 'Extracted ' + result.embeddedRom.filename + ' from ' + result.htmlName;
+                                    showToast('Extracted ROM from web bundle (' + result.embeddedRom.filename + ').');
+                                } else {
+                                    launchMode = 'html-bundle';
+                                    fileLabelSecondary.textContent = 'Self-contained HTML bundle: ' + result.htmlName;
+                                    showToast('Ready to launch bundled HTML game (' + result.htmlName + ').');
+                                }
+                            } else {
+                                launchMode = 'html-bundle';
+                                fileLabelSecondary.textContent = 'HTML web bundle: ' + result.htmlName;
+                            }
+                        }
+                    } else if (lowerName.endsWith('.html') || lowerName.endsWith('.htm')) {
+                        const htmlText = await file.text();
+                        extractedHtmlContent = htmlText;
+                        extractedHtmlName = file.name;
+                        const embedded = extractEmbeddedRomFromHtml(htmlText, file.name);
+                        if (embedded) {
+                            extractedRomBlob = embedded.blob;
+                            extractedRomFilename = embedded.filename;
+                            selectCore(embedded.core, true);
+                            downloadExtractedBtn.classList.remove('hidden');
+                            if (!embedded.hasOfflineRuntime) {
+                                launchMode = 'rom';
+                                fileLabelSecondary.textContent = 'Extracted ' + embedded.filename + ' from HTML bundle';
+                            } else {
+                                launchMode = 'html-bundle';
+                                fileLabelSecondary.textContent = 'Self-contained HTML game bundle (' + sizeMb + ' MB)';
+                            }
+                        } else {
+                            launchMode = 'html-bundle';
+                            fileLabelSecondary.textContent = 'HTML web bundle (' + sizeMb + ' MB)';
+                        }
+                    } else {
+                        // Raw ROM file (.gba, .gbc, .gb, .nds, etc.)
+                        launchMode = 'rom';
+                        const detected = detectCoreFromFilename(file.name);
+                        if (detected) {
+                            selectCore(detected, true);
+                        }
+                        fileLabelSecondary.textContent = 'Ready to launch (' + sizeMb + ' MB)';
+                    }
+
+                    launchLocalBtn.disabled = false;
+                    launchLocalBtnText.textContent = 'Start Emulation';
+                } catch (err) {
+                    launchLocalBtn.disabled = true;
+                    launchLocalBtnText.textContent = 'Start Emulation';
+                    fileLabelSecondary.textContent = err && err.message ? err.message : 'Unable to read selected file.';
+                    showToast(fileLabelSecondary.textContent, true);
+                }
+            }
+
+            // Order CDN Mirrors Based on User Selection
+            function getOrderedCdnMirrors() {
+                const pref = cdnSelect ? cdnSelect.value : 'auto';
+                if (pref === 'jsdelivr') {
+                    return [CDN_MIRRORS[1], CDN_MIRRORS[2], CDN_MIRRORS[0]];
+                }
+                return CDN_MIRRORS.slice();
+            }
+
+            // Probe a Single Asset via Ranged CORS Fetch to Confirm Availability
+            async function probeCorsAsset(url, signal) {
+                const res = await fetch(url, {
+                    method: 'GET',
+                    mode: 'cors',
+                    cache: 'no-store',
+                    headers: { Range: 'bytes=0-63' },
+                    signal: signal
+                });
+                if (!res.ok && res.status !== 206) {
+                    throw new Error('HTTP ' + res.status);
+                }
+            }
+
+            // Resolve First Working Core-Complete CDN Mirror
+            async function resolveWorkingCdn(coreId, onStatus) {
+                const mirrors = getOrderedCdnMirrors();
+                const archivePrefix = CORE_ARCHIVE_MAP[coreId] || 'mgba';
+
+                for (let i = 0; i < mirrors.length; i++) {
+                    const mirror = mirrors[i];
+                    if (onStatus) {
+                        onStatus('Checking ' + mirror.name + '...');
+                    }
+
+                    const controller = new AbortController();
+                    const timer = setTimeout(function () {
+                        controller.abort();
+                    }, 5500);
+
+                    try {
+                        await probeCorsAsset(mirror.path + 'emulator.min.js', controller.signal);
+                        try {
+                            await probeCorsAsset(mirror.path + 'cores/' + archivePrefix + '-legacy-wasm.data', controller.signal);
+                        } catch (_) {
+                            await probeCorsAsset(mirror.path + 'cores/' + archivePrefix + '-wasm.data', controller.signal);
+                        }
+                        clearTimeout(timer);
+                        return mirror.path;
+                    } catch (_) {
+                        clearTimeout(timer);
+                    }
+                }
+
+                // Fallback to first preferred mirror if probes were blocked by strict firewall/extension
+                return mirrors[0].path;
+            }
+
+            // Launch Self-Contained HTML Web Bundle Inside Sandboxed Frame
+            async function bootHtmlBundle(htmlText, title) {
+                setupView.classList.add('hidden');
+                emulatorView.classList.remove('hidden');
+                emulatorView.classList.add('flex');
+
+                activeCoreBadge.textContent = selectedCore.toUpperCase();
+                activeGameTitle.textContent = title || 'Bundled HTML Game';
+
+                gameContainer.classList.add('hidden');
+                htmlBundleFrame.classList.remove('hidden');
+
+                let processedHtml = htmlText;
+                if (/cdn\.emulatorjs\.org/i.test(processedHtml)) {
+                    const workingPath = await resolveWorkingCdn(selectedCore, function (msg) {
+                        activeGameTitle.textContent = msg;
+                    });
+                    processedHtml = processedHtml.replace(/https?:\/\/cdn\.emulatorjs\.org\/[^"']+\//gi, workingPath);
+                    activeGameTitle.textContent = title || 'Bundled HTML Game';
+                }
+
+                // Inject WakeLock & Storage shim into the top of the HTML bundle
+                const shimTag =
+                    '<script>(function(){if(navigator.wakeLock&&navigator.wakeLock.request){var r=navigator.wakeLock.request.bind(navigator.wakeLock);navigator.wakeLock.request=function(t){return r(t).catch(function(){return{released:false,type:t||"screen",release:function(){return Promise.resolve();}};});};}})();<\/script>';
+                if (/<head[^>]*>/i.test(processedHtml)) {
+                    processedHtml = processedHtml.replace(/<head[^>]*>/i, function (m) {
+                        return m + shimTag;
+                    });
+                } else {
+                    processedHtml = shimTag + processedHtml;
+                }
+
+                if (activeBlobUrl) {
+                    URL.revokeObjectURL(activeBlobUrl);
+                }
+                const bundleBlob = new Blob([processedHtml], { type: 'text/html' });
+                activeBlobUrl = URL.createObjectURL(bundleBlob);
+                htmlBundleFrame.src = activeBlobUrl;
+            }
+
+            // Launch EmulatorJS with Multi-CDN Failover
+            async function bootEmulator(romUrl, title, isRemoteUrl) {
+                setupView.classList.add('hidden');
+                emulatorView.classList.remove('hidden');
+                emulatorView.classList.add('flex');
+
+                htmlBundleFrame.classList.add('hidden');
+                gameContainer.classList.remove('hidden');
+                gameContainer.innerHTML = '';
+
+                activeCoreBadge.textContent = selectedCore.toUpperCase();
+                activeGameTitle.textContent = 'Checking emulator servers...';
+
+                // If loading from a remote URL, verify CORS/reachability first
+                if (isRemoteUrl) {
+                    try {
+                        const controller = new AbortController();
+                        const timer = setTimeout(function () { controller.abort(); }, 6000);
+                        await probeCorsAsset(romUrl, controller.signal);
+                        clearTimeout(timer);
+                    } catch (err) {
+                        showToast('Remote ROM URL could not be fetched (check CORS or file path).', true);
+                    }
+                }
+
+                const mirrors = getOrderedCdnMirrors();
+                const firstWorkingPath = await resolveWorkingCdn(selectedCore, function (statusMsg) {
+                    activeGameTitle.textContent = statusMsg;
+                });
+
+                // Put the verified working mirror first, followed by remaining mirrors
+                const orderedPaths = [firstWorkingPath].concat(
+                    mirrors
+                        .map(function (m) { return m.path; })
+                        .filter(function (p) { return p !== firstWorkingPath; })
+                );
+
+                let attemptIdx = 0;
+
+                // Monitor console errors for EmulatorJS runtime/download failures
+                if (activeConsoleErrorRestore) {
+                    activeConsoleErrorRestore();
+                    activeConsoleErrorRestore = null;
+                }
+                const origConsoleError = console.error;
+                console.error = function () {
+                    origConsoleError.apply(console, arguments);
+                    const joined = Array.from(arguments).map(String).join(' ');
+                    if (/Download error:|Failed to load emulator/i.test(joined) && attemptIdx < orderedPaths.length) {
+                        showToast('Mirror download failed—switching to backup server...', true);
+                        tryNextMirror();
+                    }
+                };
+                activeConsoleErrorRestore = function () {
+                    console.error = origConsoleError;
+                };
+
+                function tryNextMirror() {
+                    if (attemptIdx >= orderedPaths.length) {
+                        activeGameTitle.textContent = title + ' (CDN Error)';
+                        showToast('Failed to load emulator runtime from all CDN mirrors.', true);
+                        return;
+                    }
+
+                    const cdnPath = orderedPaths[attemptIdx++];
+                    activeGameTitle.textContent = title;
+
+                    // Remove any previous injected EmulatorJS scripts
+                    document.querySelectorAll('script[data-ejs-dynamic="true"]').forEach(function (s) {
+                        s.remove();
+                    });
+                    gameContainer.innerHTML = '';
+
+                    window.EJS_player = '#game';
+                    window.EJS_core = selectedCore;
+                    window.EJS_gameUrl = romUrl;
+                    window.EJS_pathtodata = cdnPath;
+                    window.EJS_threads = false;
+                    window.EJS_startOnLoaded = true;
+
+                    const loaderScript = document.createElement('script');
+                    loaderScript.src = cdnPath + 'loader.js';
+                    loaderScript.setAttribute('data-ejs-dynamic', 'true');
+                    loaderScript.onerror = function () {
+                        showToast('Primary CDN unreachable—trying fallback mirror...', true);
+                        tryNextMirror();
+                    };
+                    document.body.appendChild(loaderScript);
+                }
+
+                tryNextMirror();
+            }
+
+            // Reset Emulator and Return to Setup Screen
+            function resetLauncher() {
+                if (activeConsoleErrorRestore) {
+                    activeConsoleErrorRestore();
+                    activeConsoleErrorRestore = null;
+                }
+
+                document.querySelectorAll('script[data-ejs-dynamic="true"]').forEach(function (s) {
+                    s.remove();
+                });
+
+                if (activeBlobUrl) {
+                    URL.revokeObjectURL(activeBlobUrl);
+                    activeBlobUrl = null;
+                }
+
+                gameContainer.innerHTML = '';
+                htmlBundleFrame.removeAttribute('src');
+                htmlBundleFrame.classList.add('hidden');
+                gameContainer.classList.remove('hidden');
+
+                if (getFullscreenElement()) {
+                    const exitFn = document.exitFullscreen || document.webkitExitFullscreen || document.mozCancelFullScreen || document.msExitFullscreen;
+                    if (typeof exitFn === 'function') {
+                        try {
+                            const p = exitFn.call(document);
+                            if (p && typeof p.catch === 'function') p.catch(function () {});
+                        } catch (_) {}
+                    }
+                }
+                hideFullscreenError();
+
+                emulatorView.classList.add('hidden');
+                emulatorView.classList.remove('flex');
+                setupView.classList.remove('hidden');
+            }
+
+            // Core Selection Click Listeners
+            coreBtns.forEach(function (btn) {
+                btn.addEventListener('click', function () {
+                    selectCore(btn.dataset.core, false);
+                });
+            });
+
+            // Mode Tabs (Local File vs Hosted URL)
+            tabLocal.addEventListener('click', function () {
+                tabLocal.classList.add('border-rose-500', 'text-rose-400');
+                tabLocal.classList.remove('border-transparent', 'text-slate-400');
+                tabUrl.classList.remove('border-rose-500', 'text-rose-400');
+                tabUrl.classList.add('border-transparent', 'text-slate-400');
+                panelLocal.classList.remove('hidden');
+                panelUrl.classList.add('hidden');
+            });
+
+            tabUrl.addEventListener('click', function () {
+                tabUrl.classList.add('border-rose-500', 'text-rose-400');
+                tabUrl.classList.remove('border-transparent', 'text-slate-400');
+                tabLocal.classList.remove('border-rose-500', 'text-rose-400');
+                tabLocal.classList.add('border-transparent', 'text-slate-400');
+                panelUrl.classList.remove('hidden');
+                panelLocal.classList.add('hidden');
+                updateCodePreview();
+            });
+
+            // Drag & Drop + File Picker Listeners
+            dropZone.addEventListener('click', function () {
+                romFileInput.click();
+            });
+
+            romFileInput.addEventListener('change', function (e) {
+                if (e.target.files && e.target.files[0]) {
+                    handleFileSelection(e.target.files[0]);
+                }
+            });
+
+            dropZone.addEventListener('dragover', function (e) {
+                e.preventDefault();
+                dropZone.classList.add('border-rose-500', 'bg-rose-500/5');
+            });
+
+            dropZone.addEventListener('dragleave', function () {
+                dropZone.classList.remove('border-rose-500', 'bg-rose-500/5');
+            });
+
+            dropZone.addEventListener('drop', function (e) {
+                e.preventDefault();
+                dropZone.classList.remove('border-rose-500', 'bg-rose-500/5');
+                if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {
+                    handleFileSelection(e.dataTransfer.files[0]);
+                }
+            });
+
+            // Start Local Emulation Button
+            launchLocalBtn.addEventListener('click', function () {
+                if (!selectedFile) return;
+
+                if (launchMode === 'html-bundle' && extractedHtmlContent) {
+                    bootHtmlBundle(extractedHtmlContent, extractedHtmlName || selectedFile.name);
+                    return;
+                }
+
+                const blobToBoot = extractedRomBlob || selectedFile;
+                const displayName = extractedRomFilename || selectedFile.name;
+
+                if (activeBlobUrl) {
+                    URL.revokeObjectURL(activeBlobUrl);
+                }
+                activeBlobUrl = URL.createObjectURL(blobToBoot);
+                bootEmulator(activeBlobUrl, displayName, false);
+            });
+
+            // Save Extracted ROM Button (for clean GitHub Pages uploads)
+            downloadExtractedBtn.addEventListener('click', function () {
+                if (!extractedRomBlob) return;
+                const tempUrl = URL.createObjectURL(extractedRomBlob);
+                const a = document.createElement('a');
+                a.href = tempUrl;
+                a.download = extractedRomFilename || 'extracted_rom.' + selectedCore;
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+                setTimeout(function () {
+                    URL.revokeObjectURL(tempUrl);
+                }, 1500);
+                showToast('Saved ' + (extractedRomFilename || 'ROM') + ' to your downloads.');
+            });
+
+            // Hosted URL & Snippet Generator Listeners
+            romUrlInput.addEventListener('input', updateCodePreview);
+            cdnSelect.addEventListener('change', updateCodePreview);
+
+            launchUrlBtn.addEventListener('click', function () {
+                const url = normalizeRemoteRomUrl(romUrlInput.value);
+                if (!url) {
+                    showToast('Please enter a valid ROM file URL or relative path first.', true);
+                    return;
+                }
+                const title = url.split('/').pop().split('?')[0] || 'Remote ROM';
+                bootEmulator(url, title, true);
+            });
+
+            copyCodeBtn.addEventListener('click', function () {
+                const snippet = generateHtmlSnippet();
+                const textarea = document.createElement('textarea');
+                textarea.value = snippet;
+                textarea.style.position = 'fixed';
+                textarea.style.opacity = '0';
+                document.body.appendChild(textarea);
+                textarea.select();
+                try {
+                    document.execCommand('copy');
+                    showToast('Configured HTML code copied to clipboard!');
+                } catch (_) {
+                    showToast('Unable to copy automatically—please select and copy the code box.', true);
+                }
+                textarea.remove();
+            });
+
+            // Reset / Switch ROM Button
+            resetLauncherBtn.addEventListener('click', resetLauncher);
+
+            // Return Active Fullscreen Element Across Browser Vendors
+            function getFullscreenElement() {
+                return (
+                    document.fullscreenElement ||
+                    document.webkitFullscreenElement ||
+                    document.mozFullScreenElement ||
+                    document.msFullscreenElement ||
+                    null
+                );
+            }
+
+            // Display Fullscreen Error in Both Inline Banner and Toast Notification
+            function showFullscreenError(message) {
+                const text = message || 'Unable to enter fullscreen mode.';
+                if (fullscreenErrorText && fullscreenErrorBanner) {
+                    fullscreenErrorText.textContent = text;
+                    fullscreenErrorBanner.classList.remove('hidden');
+                }
+                showToast(text, true);
+            }
+
+            // Hide Inline Fullscreen Error Banner
+            function hideFullscreenError() {
+                if (fullscreenErrorBanner) {
+                    fullscreenErrorBanner.classList.add('hidden');
+                }
+            }
+
+            // Sync Fullscreen Button Label and Icon State
+            function updateFullscreenButtonState() {
+                const isFs = Boolean(getFullscreenElement());
+                if (fullscreenBtnText) {
+                    fullscreenBtnText.textContent = isFs ? 'Exit Fullscreen' : 'Fullscreen';
+                }
+                if (fullscreenIconEnter && fullscreenIconExit) {
+                    if (isFs) {
+                        fullscreenIconEnter.classList.add('hidden');
+                        fullscreenIconExit.classList.remove('hidden');
+                    } else {
+                        fullscreenIconEnter.classList.remove('hidden');
+                        fullscreenIconExit.classList.add('hidden');
+                    }
+                }
+            }
+
+            // Toggle Fullscreen Mode with Error Handling
+            function toggleFullscreen() {
+                hideFullscreenError();
+
+                if (getFullscreenElement()) {
+                    const exitFn =
+                        document.exitFullscreen ||
+                        document.webkitExitFullscreen ||
+                        document.mozCancelFullScreen ||
+                        document.msExitFullscreen;
+
+                    if (typeof exitFn !== 'function') {
+                        showFullscreenError('Exiting fullscreen is not supported by this browser.');
+                        return;
+                    }
+
+                    try {
+                        const exitResult = exitFn.call(document);
+                        if (exitResult && typeof exitResult.catch === 'function') {
+                            exitResult.catch(function (err) {
+                                showFullscreenError('Could not exit fullscreen: ' + (err && err.message ? err.message : 'Browser denied request.'));
+                            });
+                        }
+                    } catch (err) {
+                        showFullscreenError('Could not exit fullscreen: ' + (err && err.message ? err.message : 'Unexpected error.'));
+                    }
+                    return;
+                }
+
+                // Verify Fullscreen Permission and API Availability
+                if (document.fullscreenEnabled === false || document.webkitFullscreenEnabled === false) {
+                    showFullscreenError('Fullscreen failed: Fullscreen is blocked by browser or embedded frame permissions.');
+                    return;
+                }
+
+                const requestFn =
+                    emulatorView.requestFullscreen ||
+                    emulatorView.webkitRequestFullscreen ||
+                    emulatorView.mozRequestFullScreen ||
+                    emulatorView.msRequestFullscreen;
+
+                if (typeof requestFn !== 'function') {
+                    showFullscreenError('Fullscreen failed: Your browser or device does not support the Fullscreen API.');
+                    return;
+                }
+
+                try {
+                    const reqResult = requestFn.call(emulatorView);
+                    if (reqResult && typeof reqResult.catch === 'function') {
+                        reqResult.catch(function (err) {
+                            const detail = err && err.message ? err.message : 'Request was blocked by browser or iframe sandbox.';
+                            showFullscreenError('Fullscreen failed: ' + detail);
+                        });
+                    }
+                } catch (err) {
+                    const detail = err && err.message ? err.message : 'Request was blocked by browser or iframe sandbox.';
+                    showFullscreenError('Fullscreen failed: ' + detail);
+                }
+            }
+
+            // Fullscreen Event Listeners
+            if (fullscreenBtn) {
+                fullscreenBtn.addEventListener('click', toggleFullscreen);
+            }
+            if (dismissFullscreenErrorBtn) {
+                dismissFullscreenErrorBtn.addEventListener('click', hideFullscreenError);
+            }
+
+            ['fullscreenchange', 'webkitfullscreenchange', 'mozfullscreenchange', 'MSFullscreenChange'].forEach(function (evtName) {
+                document.addEventListener(evtName, function () {
+                    if (getFullscreenElement()) {
+                        hideFullscreenError();
+                    }
+                    updateFullscreenButtonState();
+                });
+            });
+
+            ['fullscreenerror', 'webkitfullscreenerror'].forEach(function (evtName) {
+                document.addEventListener(evtName, function () {
+                    showFullscreenError('Fullscreen failed: The browser rejected the fullscreen request.');
+                    updateFullscreenButtonState();
+                });
+            });
+
+            // Initialize Initial Preview
+            updateCodePreview();
+        })();
+    </script>
+</body>
+</html>
